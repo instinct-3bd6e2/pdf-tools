@@ -65,7 +65,7 @@
   function isDiacritic(code) { return (code >= 0x064b && code <= 0x0652) || code === 0x0670 || (code >= 0x06d6 && code <= 0x06ed); }
   function canJoinAfter(code) { var f = FORMS[code]; return !!(f && f[2] !== null); }
 
-  function shapeArabicRun(run) {
+  function shapeArabicRun(run, keepLogical) {
     // returns shaped string in visual (reversed) order
     var chars = [];
     for (var i = 0; i < run.length; i++) chars.push(run.codePointAt(i));
@@ -116,7 +116,7 @@
       }
     }
     if (cur.length) units.push(cur);
-    units.reverse();
+    if (!keepLogical) units.reverse();
     var res = "";
     for (var i = 0; i < units.length; i++) {
       for (var m = 0; m < units[i].length; m++) res += String.fromCodePoint(units[i][m]);
@@ -139,5 +139,34 @@
     return shaped.join(" ");
   }
 
-  global.ArabicReshaper = { reshape: reshape };
+  // Lay a line out as visual-order words (left to right) for drawing word by word.
+  // Paragraph direction follows the first strong character, like the browser preview.
+  function layoutLine(line) {
+    var words = line.split(/\s+/).filter(function (w) { return w.length; });
+    if (!words.length) return [];
+    var isAr = words.map(function (w) { return AR_RANGE.test(w); });
+    var firstStrong = null;
+    for (var i = 0; i < line.length && firstStrong === null; i++) {
+      var ch = line[i];
+      if (AR_RANGE.test(ch)) firstStrong = "rtl";
+      else if (/[A-Za-z]/.test(ch)) firstStrong = "ltr";
+    }
+    var rtl = firstStrong === "rtl";
+    var segs = [];
+    words.forEach(function (w, k) {
+      // numbers/punctuation-only words join the previous segment
+      var ar = isAr[k];
+      var onlyNeutral = !AR_RANGE.test(w) && !/[A-Za-z]/.test(w);
+      var last = segs[segs.length - 1];
+      if (last && (last.ar === ar || onlyNeutral)) last.w.push(ar ? shapeArabicRun(w, true) : w);
+      else segs.push({ ar: ar, w: [ar ? shapeArabicRun(w, true) : w] });
+    });
+    segs.forEach(function (sg) { if (sg.ar) sg.w.reverse(); });
+    if (rtl) segs.reverse();
+    var out = [];
+    segs.forEach(function (sg) { out = out.concat(sg.w); });
+    return out;
+  }
+
+  global.ArabicReshaper = { reshape: reshape, layoutLine: layoutLine };
 })(window);

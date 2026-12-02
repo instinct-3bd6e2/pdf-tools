@@ -799,12 +799,28 @@
       // selected item card
       var selCard = el("div", "card hidden");
       selCard.appendChild(el("h4", null, "العنصر المحدد"));
+      var selTextField = el("div", "field");
+      selTextField.appendChild(el("label", null, "النص"));
+      var selText = document.createElement("textarea");
+      selText.rows = 2;
+      selTextField.appendChild(selText);
+      selCard.appendChild(selTextField);
       var selSizeField = el("div", "field");
       selSizeField.appendChild(el("label", null, isText ? "حجم الخط (نقطة)" : "العرض (نقطة)"));
       var selSize = document.createElement("input");
       selSize.type = "number"; selSize.min = 5; selSize.max = 2000;
       selSizeField.appendChild(selSize);
       selCard.appendChild(selSizeField);
+      var selColorField = el("div", "field");
+      selColorField.appendChild(el("label", null, "اللون"));
+      var selColor = document.createElement("input");
+      selColor.type = "color";
+      selColor.style.cssText = "width:60px;height:34px;border:1px solid var(--line);border-radius:8px;background:#fff;cursor:pointer;";
+      selColorField.appendChild(selColor);
+      selCard.appendChild(selColorField);
+      selTextField.classList.toggle("hidden", !isText);
+      selColorField.classList.toggle("hidden", !isText);
+      selCard.appendChild(el("p", "hint", "اسحب العنصر لتحريكه، واسحب المقبض عند الزاوية لتغيير حجمه. الأسهم تحرّك بدقة (Shift = أسرع) و Delete يحذف."));
       var delItem = el("button", "btn btn-ghost", "🗑 حذف العنصر");
       delItem.style.width = "100%";
       selCard.appendChild(delItem);
@@ -823,6 +839,7 @@
 
       var note = el("div", "note-box", "ملاحظة: هذه الإضافات تُرسم فوق الصفحة الأصلية ولا تعدّل محتواها الأصلي. اسحب أي عنصر لتغيير مكانه.");
       body.appendChild(note);
+      body.appendChild(el("div", "note-box", "تنبيه خصوصية: تغطية معلومة بنص أو صورة لا تحذفها من الملف. المحتوى الأصلي يبقى داخل الـ PDF ويمكن استخراجه، فلا تعتمد على هذه الأداة لإخفاء بيانات حساسة قبل مشاركة الملف."));
 
       var actions = el("div", "actions-row");
       var saveBtn = el("button", "btn btn-primary", "💾 حفظ الملف مع الإضافات");
@@ -831,122 +848,260 @@
       var prog = wrapProg(); body.appendChild(prog);
 
       // ---- editor state ----
-      var pdfDoc = null;       // pdf.js doc
+      // Positions are stored as fractions of the page (x, y of page width/height,
+      // w of page width) so they stay exact at any display size and in the export.
+      var pdfDoc = null;
       var pageNo = 1;
-      var scale = 1.6;         // render scale
-      var viewport = null;
-      var cssW = {};           // pageNo -> displayed css width
-      var baseW = {};          // pageNo -> page width in points
-      var currentFx = 1;       // points per css px on the current page
-      var items = [];          // {id, type, page, x, y, w, h (css px at render scale), text?, fontSize?, color?, imgBytes?, isPng?, url?}
+      var scale = 2;
+      var pageSizes = {};      // pageNo -> {w, h} in points
+      var items = [];          // {id,type,page,x,y,w,ar?,text?,fontSize?,color?,imgBytes?,isPng?,url?}
+      var nodes = {};          // id -> DOM node
       var nextId = 1;
       var selectedId = null;
+      var LH = 1.3;            // text line height (em)
+      var metrics = { a: 0.95, d: 0.45 };
+      function measureMetrics() {
+        try {
+          var cx = document.createElement("canvas").getContext("2d");
+          cx.font = "100px AmiriPreview";
+          var m = cx.measureText("Hg");
+          if (m.fontBoundingBoxAscent) metrics = { a: m.fontBoundingBoxAscent / 100, d: m.fontBoundingBoxDescent / 100 };
+        } catch (e) {}
+      }
+      if (document.fonts && document.fonts.load) {
+        document.fonts.load("20px AmiriPreview", "Hg").then(function () { measureMetrics(); layoutAll(); }, function () {});
+      }
+      measureMetrics();
+
+      function byId(id) { return items.find(function (x) { return x.id === id; }); }
+      function ps() { return pageSizes[pageNo] || { w: 595, h: 842 }; }
+      function stageW() { return stage.clientWidth || 1; }
+      function ptsPerPx() { return ps().w / stageW(); }
 
       pdfjsLib.getDocument({ data: info.bytes.slice(0) }).promise.then(function (d) {
         pdfDoc = d;
         renderPage();
       });
 
+      var renderToken = 0;
       function renderPage() {
         if (!pdfDoc) return;
+        var tok = ++renderToken;
         pdfDoc.getPage(pageNo).then(function (pg) {
-          viewport = pg.getViewport({ scale: scale });
+          var v1 = pg.getViewport({ scale: 1 });
+          pageSizes[pageNo] = { w: v1.width, h: v1.height };
+          var dpr = Math.min(window.devicePixelRatio || 1, 2);
+          var viewport = pg.getViewport({ scale: Math.max(scale, dpr * 1.2) });
           canvas.width = viewport.width;
           canvas.height = viewport.height;
-          baseW[pageNo] = pg.getViewport({ scale: 1 }).width;
-          cssW[pageNo] = canvas.clientWidth || viewport.width;
-          currentFx = baseW[pageNo] / cssW[pageNo];
           pinfo.textContent = "صفحة " + pageNo + " من " + info.pages;
           var ctx = canvas.getContext("2d");
           ctx.fillStyle = "#fff";
           ctx.fillRect(0, 0, canvas.width, canvas.height);
-          pg.render({ canvasContext: ctx, viewport: viewport }).promise.then(function () {
-            drawOverlays();
+          return pg.render({ canvasContext: ctx, viewport: viewport }).promise.then(function () {
+            if (tok === renderToken) buildNodes();
           });
         });
       }
 
-      function drawOverlays() {
+      function buildNodes() {
         stage.querySelectorAll(".overlay-item").forEach(function (n) { n.remove(); });
+        nodes = {};
         items.filter(function (it) { return it.page === pageNo; }).forEach(function (it) {
-          var d = el("div", "overlay-item" + (it.id === selectedId ? " selected" : ""));
-          d.style.left = it.x + "px";
-          d.style.top = it.y + "px";
-          d.style.width = it.w + "px";
+          var d = el("div", "overlay-item");
           if (it.type === "text") {
-            var span = el("span", "txt");
-            span.textContent = it.text;
-            span.style.fontSize = it.fontSize / currentFx + "px";
-            span.style.color = it.color;
-            span.style.fontFamily = "'AmiriPreview', 'Segoe UI', Tahoma, sans-serif";
-            d.style.height = "auto";
-            d.style.width = "auto";
-            d.style.maxWidth = (canvas.clientWidth - it.x - 8) + "px";
-            d.appendChild(span);
+            d.appendChild(el("span", "txt"));
           } else {
             var im = document.createElement("img");
             im.src = it.url;
             im.draggable = false;
-            d.style.height = it.h + "px";
             d.appendChild(im);
           }
-          d.addEventListener("pointerdown", function (e) {
-            e.preventDefault();
-            select(it.id);
-            var sx = e.clientX, sy = e.clientY, ox = it.x, oy = it.y;
-            function mv(ev) {
-              it.x = Math.max(0, Math.min(canvas.clientWidth - 20, ox + ev.clientX - sx));
-              it.y = Math.max(0, Math.min(canvas.clientHeight - 14, oy + ev.clientY - sy));
-              d.style.left = it.x + "px";
-              d.style.top = it.y + "px";
-            }
-            function up() {
-              window.removeEventListener("pointermove", mv);
-              window.removeEventListener("pointerup", up);
-            }
-            window.addEventListener("pointermove", mv);
-            window.addEventListener("pointerup", up);
-          });
+          var h = el("div", "resize-handle");
+          d.appendChild(h);
+          attachDrag(d, h, it);
+          nodes[it.id] = d;
           stage.appendChild(d);
         });
+        layoutAll();
         refreshList();
+      }
+
+      function layoutAll() {
+        items.forEach(function (it) { if (nodes[it.id]) layoutNode(it); });
+      }
+      function layoutNode(it) {
+        var d = nodes[it.id];
+        if (!d) return;
+        d.style.left = (it.x * 100) + "%";
+        d.style.top = (it.y * 100) + "%";
+        d.classList.toggle("selected", it.id === selectedId);
+        if (it.type === "text") {
+          var span = d.querySelector(".txt");
+          span.textContent = it.text;
+          span.style.fontSize = (it.fontSize / ptsPerPx()) + "px";
+          span.style.lineHeight = LH;
+          span.style.color = it.color;
+        } else {
+          d.style.width = (it.w * 100) + "%";
+        }
+      }
+
+      function clampItem(it) {
+        var d = nodes[it.id];
+        var wf = d ? d.offsetWidth / stageW() : it.w;
+        var hf = d ? d.offsetHeight / stage.clientHeight : 0.05;
+        it.x = Math.max(-wf * 0.8, Math.min(1 - wf * 0.2, it.x));
+        it.y = Math.max(-hf * 0.8, Math.min(1 - hf * 0.2, it.y));
+      }
+
+      function attachDrag(d, handle, it) {
+        d.addEventListener("pointerdown", function (e) {
+          if (e.target === handle) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (selectedId !== it.id) select(it.id);
+          var sw = stageW(), sh = stage.clientHeight;
+          var sx = e.clientX, sy = e.clientY, ox = it.x, oy = it.y;
+          d.setPointerCapture(e.pointerId);
+          d.classList.add("dragging");
+          function mv(ev) {
+            it.x = ox + (ev.clientX - sx) / sw;
+            it.y = oy + (ev.clientY - sy) / sh;
+            clampItem(it);
+            d.style.left = (it.x * 100) + "%";
+            d.style.top = (it.y * 100) + "%";
+          }
+          function up() {
+            d.classList.remove("dragging");
+            d.removeEventListener("pointermove", mv);
+            d.removeEventListener("pointerup", up);
+            d.removeEventListener("pointercancel", up);
+          }
+          d.addEventListener("pointermove", mv);
+          d.addEventListener("pointerup", up);
+          d.addEventListener("pointercancel", up);
+        });
+        handle.addEventListener("pointerdown", function (e) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (selectedId !== it.id) select(it.id);
+          var sx = e.clientX;
+          var startW = d.offsetWidth || 1;
+          var startFs = it.fontSize, startImgW = it.w;
+          handle.setPointerCapture(e.pointerId);
+          function mv(ev) {
+            var ratio = Math.max(0.1, (startW + (ev.clientX - sx)) / startW);
+            if (it.type === "text") {
+              it.fontSize = Math.max(5, Math.min(400, Math.round(startFs * ratio * 2) / 2));
+            } else {
+              it.w = Math.max(0.03, Math.min(1.5, startImgW * ratio));
+            }
+            layoutNode(it);
+            syncSel(it);
+          }
+          function up() {
+            handle.removeEventListener("pointermove", mv);
+            handle.removeEventListener("pointerup", up);
+            handle.removeEventListener("pointercancel", up);
+          }
+          handle.addEventListener("pointermove", mv);
+          handle.addEventListener("pointerup", up);
+          handle.addEventListener("pointercancel", up);
+        });
+      }
+
+      // tap on the empty page deselects
+      stage.addEventListener("pointerdown", function (e) {
+        if (e.target === canvas) select(null);
+      });
+
+      function syncSel(it) {
+        if (!it) return;
+        if (it.type === "text") {
+          selSize.value = Math.round(it.fontSize * 10) / 10;
+        } else {
+          selSize.value = Math.round(it.w * ps().w);
+        }
       }
 
       function select(id) {
         selectedId = id;
-        var it = items.find(function (x) { return x.id === id; });
+        var it = id == null ? null : byId(id);
         selCard.classList.toggle("hidden", !it);
         if (it) {
-          selSize.value = it.type === "text" ? it.fontSize : Math.round(it.w * currentFx);
+          syncSel(it);
+          if (it.type === "text") {
+            if (document.activeElement !== selText) selText.value = it.text;
+            selColor.value = it.color;
+          }
         }
-        drawOverlays();
+        items.forEach(function (x) { if (nodes[x.id]) nodes[x.id].classList.toggle("selected", x.id === selectedId); });
+        refreshList();
       }
 
       selSize.addEventListener("input", function () {
-        var it = items.find(function (x) { return x.id === selectedId; });
+        var it = byId(selectedId);
         if (!it) return;
         var v = parseFloat(selSize.value);
         if (!(v > 0)) return;
-        if (it.type === "text") {
-          it.fontSize = v;
-        } else {
-          var ratio = it.h / it.w;
-          it.w = v / currentFx;
-          it.h = it.w * ratio;
-        }
-        drawOverlays();
+        if (it.type === "text") it.fontSize = Math.min(400, v);
+        else it.w = v / ps().w;
+        layoutNode(it);
+      });
+      selText.addEventListener("input", function () {
+        var it = byId(selectedId);
+        if (!it || it.type !== "text") return;
+        it.text = selText.value || " ";
+        layoutNode(it);
+        refreshList();
+      });
+      selColor.addEventListener("input", function () {
+        var it = byId(selectedId);
+        if (!it || it.type !== "text") return;
+        it.color = selColor.value;
+        layoutNode(it);
       });
 
-      delItem.addEventListener("click", function () {
+      function deleteSelected() {
         var i = items.findIndex(function (x) { return x.id === selectedId; });
-        if (i >= 0) {
-          if (items[i].url) URL.revokeObjectURL(items[i].url);
-          items.splice(i, 1);
-        }
-        selectedId = null;
-        selCard.classList.add("hidden");
-        drawOverlays();
-      });
+        if (i < 0) return;
+        if (items[i].url) URL.revokeObjectURL(items[i].url);
+        var n = nodes[items[i].id];
+        if (n) n.remove();
+        delete nodes[items[i].id];
+        items.splice(i, 1);
+        select(null);
+      }
+      delItem.addEventListener("click", deleteSelected);
+
+      // keyboard: arrows nudge, Delete removes
+      function onKey(e) {
+        if (!document.body.contains(stage)) { document.removeEventListener("keydown", onKey); return; }
+        var t = e.target;
+        if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA")) return;
+        var it = byId(selectedId);
+        if (!it) return;
+        var step = (e.shiftKey ? 10 : 1) * ptsPerPx() / ps().w; // 1 css px
+        if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); deleteSelected(); return; }
+        var dx = 0, dy = 0;
+        if (e.key === "ArrowLeft") dx = -step;
+        else if (e.key === "ArrowRight") dx = step;
+        else if (e.key === "ArrowUp") dy = -step * ps().w / ps().h;
+        else if (e.key === "ArrowDown") dy = step * ps().w / ps().h;
+        else return;
+        e.preventDefault();
+        it.x += dx; it.y += dy;
+        clampItem(it);
+        layoutNode(it);
+      }
+      document.addEventListener("keydown", onKey);
+
+      if (window.ResizeObserver) {
+        new ResizeObserver(function () { layoutAll(); }).observe(stage);
+      } else {
+        window.addEventListener("resize", layoutAll);
+      }
 
       function refreshList() {
         itemsList.innerHTML = "";
@@ -960,11 +1115,25 @@
           chip.appendChild(el("span", "lbl", lbl));
           chip.appendChild(el("span", "fmeta", "ص " + it.page));
           chip.onclick = function () {
-            if (it.page !== pageNo) { pageNo = it.page; renderPage(); }
-            select(it.id);
+            if (it.page !== pageNo) {
+              pageNo = it.page;
+              selectedId = it.id;
+              renderPage();
+              select(it.id);
+            } else select(it.id);
           };
           itemsList.appendChild(chip);
         });
+      }
+
+      function afterAdd(it) {
+        items.push(it);
+        var d = el("div", "overlay-item");
+        // rebuild nodes for the page so the new one gets handles and listeners
+        buildNodes();
+        select(it.id);
+        var n = nodes[it.id];
+        if (n && n.scrollIntoView && false) n.scrollIntoView();
       }
 
       if (isText) {
@@ -972,37 +1141,33 @@
           var t = textInput.value.trim();
           if (!t) { toast("اكتب نصًا أولًا", "err"); return; }
           var fs = Math.max(8, Math.min(200, parseFloat(sizeInput.value) || 22));
-          items.push({
+          afterAdd({
             id: nextId++, type: "text", page: pageNo,
-            x: 30, y: 30, w: 0, h: 0,
+            x: 0.08, y: 0.08, w: 0,
             text: t, fontSize: fs, color: colorInput.value
           });
           textInput.value = "";
-          select(nextId - 1);
         });
       }
 
       function addImageItem(file) {
         readBuf(file).then(function (buf) {
           var isPng = /png/i.test(file.type) || /\.png$/i.test(file.name);
-          var url = URL.createObjectURL(new Blob([buf]));
+          var url = URL.createObjectURL(new Blob([buf], { type: isPng ? "image/png" : "image/jpeg" }));
           var im = new Image();
           im.onload = function () {
-            var w = Math.min(180, im.naturalWidth);
-            var h = w * im.naturalHeight / im.naturalWidth;
-            items.push({
+            afterAdd({
               id: nextId++, type: "image", page: pageNo,
-              x: 30, y: 30, w: w, h: h,
+              x: 0.08, y: 0.08, w: 0.3, ar: im.naturalHeight / im.naturalWidth,
               imgBytes: buf, isPng: isPng, url: url
             });
-            select(nextId - 1);
           };
           im.src = url;
         });
       }
 
-      prevB.onclick = function () { if (pageNo > 1) { pageNo--; renderPage(); } };
-      nextB.onclick = function () { if (pageNo < info.pages) { pageNo++; renderPage(); } };
+      prevB.onclick = function () { if (pageNo > 1) { pageNo--; selectedId = null; selCard.classList.add("hidden"); renderPage(); } };
+      nextB.onclick = function () { if (pageNo < info.pages) { pageNo++; selectedId = null; selCard.classList.add("hidden"); renderPage(); } };
 
       saveBtn.onclick = function () {
         if (!items.length) { toast("أضف عنصرًا واحدًا على الأقل", "err"); return; }
@@ -1023,40 +1188,41 @@
             chain = chain.then(function () {
               var page = doc.getPage(it.page - 1);
               var size = page.getSize();
-              // pdf.js viewport scale vs page points
-              return pdfDoc.getPage(it.page).then(function (pg) {
-                var base = pg.getViewport({ scale: 1 });
-                var fx = base.width / (cssW[it.page] || base.width); // css px -> page pts
-                if (it.type === "text") {
-                  var shaped = window.ArabicReshaper.reshape(it.text);
-                  var hex = it.color;
-                  var r = parseInt(hex.slice(1, 3), 16) / 255;
-                  var g = parseInt(hex.slice(3, 5), 16) / 255;
-                  var b = parseInt(hex.slice(5, 7), 16) / 255;
-                  var xPts = it.x * fx;
-                  var yPts = size.height - (it.y * fx) - it.fontSize; // baseline approx
-                  var lines = shaped.split("\n");
-                  lines.forEach(function (ln, li) {
-                    page.drawText(ln, {
-                      x: xPts,
-                      y: yPts - li * it.fontSize * 1.3,
-                      size: it.fontSize,
+              var pw = size.width, phh = size.height;
+              if (it.type === "text") {
+                var hex = it.color;
+                var r = parseInt(hex.slice(1, 3), 16) / 255;
+                var g = parseInt(hex.slice(3, 5), 16) / 255;
+                var b = parseInt(hex.slice(5, 7), 16) / 255;
+                var xPts = it.x * pw;
+                var topPts = it.y * phh;
+                var fs = it.fontSize;
+                var baseOff = (LH - (metrics.a + metrics.d)) / 2 * fs + metrics.a * fs;
+                var spaceW = amiri.widthOfTextAtSize(" ", fs);
+                it.text.split("\n").forEach(function (ln, li) {
+                  var cx = xPts;
+                  window.ArabicReshaper.layoutLine(ln).forEach(function (word) {
+                    page.drawText(word, {
+                      x: cx,
+                      y: phh - (topPts + li * LH * fs + baseOff),
+                      size: fs,
                       font: amiri,
                       color: PDFLib.rgb(r, g, b)
                     });
+                    cx += amiri.widthOfTextAtSize(word, fs) + spaceW;
                   });
-                } else {
-                  return embedImage(doc, it.imgBytes, it.isPng ? "png" : "jpg").then(function (img) {
-                    var wPts = it.w * fx;
-                    var hPts = it.h * fx;
-                    var xPts = it.x * fx;
-                    var yPts = size.height - it.y * fx - hPts;
-                    page.drawImage(img, { x: xPts, y: yPts, width: wPts, height: hPts });
-                  });
-                }
+                });
                 done++;
                 prog.set(10 + 75 * done / items.length, "أضيف " + done + " من " + items.length);
-              });
+              } else {
+                return embedImage(doc, it.imgBytes, it.isPng ? "png" : "jpg").then(function (img) {
+                  var wPts = it.w * pw;
+                  var hPts = wPts * it.ar;
+                  page.drawImage(img, { x: it.x * pw, y: phh - it.y * phh - hPts, width: wPts, height: hPts });
+                  done++;
+                  prog.set(10 + 75 * done / items.length, "أضيف " + done + " من " + items.length);
+                });
+              }
             });
           });
           return chain;
