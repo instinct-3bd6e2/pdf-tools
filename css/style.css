@@ -270,6 +270,8 @@ input:focus, select:focus, textarea:focus { outline: 2px solid #c9cfff; border-c
   border: 1px solid var(--line);
   border-radius: var(--radius-md);
   overflow: hidden;
+  overflow: clip;
+  direction: ltr;
   background: #525659;
   touch-action: pan-y;
   user-select: none;
@@ -277,6 +279,7 @@ input:focus, select:focus, textarea:focus { outline: 2px solid #c9cfff; border-c
 }
 .stage canvas { display: block; width: 100%; height: auto; }
 .overlay-item {
+  direction: rtl;
   position: absolute;
   cursor: grab;
   outline: 1.5px dashed transparent;
